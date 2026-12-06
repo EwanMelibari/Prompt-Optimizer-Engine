@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .contract import Intent, IntentClassificationResult
+from .intent_interface import Intent, IntentClassificationResult
 from .policy import ClassifierConfig, Decision, decide, truncate_head_tail
 
 logger = logging.getLogger(__name__)
