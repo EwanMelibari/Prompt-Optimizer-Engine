@@ -82,6 +82,23 @@ requests; a warmup failure fails startup. Shutdown closes the classifier
 and the LLM client. `/health` reports `configured` (env valid) and
 `ready` (warmup completed) and never calls the model itself.
 
+## Optimize a prompt over HTTP
+
+```bash
+curl -X POST http://127.0.0.1:8000/optimize \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Write a python script that parses nginx logs ..."}'
+```
+
+Response: `{status, prompt, classification, analysis, alternatives[{strategy, prompt, status:"accepted"}], errors[{stage, error_type, strategy}]}`.
+`COMPLETE`/`PARTIAL` → HTTP 200; `FAILED` pipeline → HTTP 502 (same body);
+`STALE` → HTTP 409; blank/missing prompt → HTTP 422; unexpected errors →
+HTTP 500 with a safe message. Interactive schema at `/docs`.
+On a 6 GB GPU, running the Laya classifier on GPU alongside Ollama can
+partially offload the LLM and slow inference past stage timeouts; start
+the app with `CUDA_VISIBLE_DEVICES=` (classifier on CPU) if you see
+analysis timeouts.
+
 ## Use the pipeline in code
 
 ```python
