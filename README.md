@@ -1,7 +1,7 @@
 # Prompt-Optimizer-Engine
 
 ## Status : Under construction
-### Requirements Analysis phase ⌛︎
+### Generation pipeline implemented (intent → requirement analysis → 3 strategy alternatives → validation), local Ollama runtime (`qwen3.5:4b`) wired. See `fastapi-poe/README.md` for setup and `imp_documentation/LLM_Generation_Pipeline_Doc.md` for the LLM-layer design.
 
 ## What is Prompt-Optimizer-Engine?
 > Prompt-Optimizer-Engine is an adaptive, real-time prompt enhancement engine designed to help users construct clearer, more effective AI prompts.
