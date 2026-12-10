@@ -109,12 +109,13 @@ class OllamaClient:
                 response = await self._client.post("/api/chat", json=self.build_payload(request))
             except asyncio.CancelledError:
                 raise
-            except httpx.TimeoutException as exc:
-                raise LLMTimeoutError("ollama request timed out") from exc
-            except httpx.HTTPError as exc:
-                # ConnectError / network errors: fixed message, never the
-                # exception text (which may echo the URL or request).
-                raise LLMUnavailableError("ollama unavailable") from exc
+            except httpx.TimeoutException:
+                raise LLMTimeoutError("ollama request timed out") from None
+            except httpx.HTTPError:
+                # ConnectError / network errors: fixed message, chaining
+                # suppressed so traceback logging cannot leak exception text
+                # (which may echo the URL, request or prompt).
+                raise LLMUnavailableError("ollama unavailable") from None
         return self._content_from(response)
 
     @staticmethod
@@ -130,8 +131,8 @@ class OllamaClient:
             raise LLMUnavailableError("ollama request failed")
         try:
             data = response.json()
-        except ValueError as exc:
-            raise LLMMalformedResponseError("ollama returned a malformed response") from exc
+        except ValueError:
+            raise LLMMalformedResponseError("ollama returned a malformed response") from None
         if not isinstance(data, dict):
             raise LLMMalformedResponseError("ollama returned a malformed response")
         message = data.get("message")

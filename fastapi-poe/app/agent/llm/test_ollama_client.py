@@ -240,3 +240,37 @@ def test_settings_reject_bad_numbers():
 def test_direct_unsupported_provider_settings_cannot_build_a_client():
     with pytest.raises(LLMConfigurationError):
         ProviderSettings(provider="openai").build_client()
+
+
+def test_adapter_errors_do_not_chain_secrets_into_tracebacks():
+    import traceback
+
+    def handler(request):
+        raise httpx.ConnectError(f"refused while sending {SECRET}", request=request)
+
+    client = make_client(handler)
+    try:
+        with pytest.raises(LLMUnavailableError) as caught:
+            run(client.complete(LLMRequest(system="s", user=SECRET)))
+    finally:
+        run(client.aclose())
+    exc = caught.value
+    assert SECRET not in str(exc)
+    assert exc.__cause__ is None and exc.__suppress_context__ is True
+    assert SECRET not in "".join(traceback.format_exception(exc))
+
+
+def test_config_errors_do_not_chain_raw_env_values():
+    import traceback
+
+    with pytest.raises(LLMConfigurationError) as caught:
+        ProviderSettings.from_env({"LLM_MAX_CONCURRENT_REQUESTS": "sk-live-secret-value"})
+    exc = caught.value
+    assert "sk-live-secret-value" not in str(exc)
+    assert exc.__cause__ is None and exc.__suppress_context__ is True
+    # format_exception() also renders test-file source lines (which contain
+    # the literal), so assert on the exception's own final line + chain absence:
+    rendered = "".join(traceback.format_exception(exc, chain=False))
+    assert rendered.strip().endswith(
+        "LLMConfigurationError: LLM_MAX_CONCURRENT_REQUESTS must be an integer")
+    assert "During handling of the above exception" not in rendered

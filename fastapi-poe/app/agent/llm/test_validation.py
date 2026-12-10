@@ -6,6 +6,8 @@ from agent.llm import (
     Constraint,
     ConstraintKind,
     GeneratedAlternative,
+    MissingInformation,
+    MissingInformationImportance,
     OutputValidator,
     Requirement,
     RequirementAnalysisResult,
@@ -148,6 +150,99 @@ def test_parenthetical_negation_preserves_exclusion_constraint():
                                  original_prompt=ORIGINAL, analysis=ANALYSIS)
     assert ViolationKind.MISSING_CONSTRAINT not in kinds(outcome)
     assert ViolationKind.NEGATION_LOST not in kinds(outcome)
+
+
+def test_wrong_target_negation_does_not_satisfy_exclusion():
+    # "Use Java, not Python" / "Do not use Python, use Java" invert the
+    # "without using Java" exclusion: a negation cue anywhere is not enough,
+    # it must bind to the excluded item.
+    for text in (
+        "Write a python script that parses nginx logs in Java. "
+        "Output a CSV summary in under 200 words. Use Java, not Python.",
+        "Write a python script that parses nginx logs. "
+        "Output a CSV summary in under 200 words. Do not use Python, use Java.",
+    ):
+        outcome = VALIDATOR.validate(Strategy.DECOMPOSITION, text,
+                                     original_prompt=ORIGINAL, analysis=ANALYSIS)
+        assert not outcome.valid, text
+        assert ViolationKind.NEGATION_LOST in kinds(outcome), text
+
+
+def test_original_negation_fallback_runs_even_when_other_constraints_exist():
+    # "except the appendix" is inverted to "including the appendix" while the
+    # analysis (correctly) also carries the Java exclusion constraint.
+    original = ORIGINAL[:-1] + ", and summarize everything except the appendix please."
+    text = GOOD + " Summarize everything including the appendix."
+    outcome = VALIDATOR.validate(Strategy.DECOMPOSITION, text,
+                                 original_prompt=original, analysis=ANALYSIS)
+    assert ViolationKind.NEGATION_LOST in kinds(outcome)
+
+
+def test_instead_of_paraphrase_preserves_exclusion():
+    text = ("Write a python script that parses nginx logs. "
+            "Output a CSV summary in under 200 words. Use Python instead of Java.")
+    outcome = VALIDATOR.validate(Strategy.DECOMPOSITION, text,
+                                 original_prompt=ORIGINAL, analysis=ANALYSIS)
+    assert ViolationKind.NEGATION_LOST not in kinds(outcome)
+
+
+def test_cardinal_scaffolding_and_ordinary_capitalised_words_are_not_invented():
+    for extra in (" Break the work into 3 steps.", " Keep the Format simple.",
+                  " Add an FAQ section at the end."):
+        outcome = VALIDATOR.validate(Strategy.DECOMPOSITION, GOOD + extra,
+                                     original_prompt=ORIGINAL, analysis=ANALYSIS)
+        assert ViolationKind.UNSUPPORTED_SPECIFIC not in kinds(outcome), extra
+
+
+def test_terms_from_missing_information_are_grounded_sources():
+    analysis = RequirementAnalysisResult(
+        constraints=ANALYSIS.constraints,
+        missing_information=(MissingInformation(
+            description="Input via URL or stdin file",
+            importance=MissingInformationImportance.NECESSARY),),
+    )
+    outcome = VALIDATOR.validate(Strategy.CONTEXT_INJECTION, GOOD + " Accept the logs via URL.",
+                                 original_prompt=ORIGINAL, analysis=analysis)
+    assert ViolationKind.UNSUPPORTED_SPECIFIC not in kinds(outcome)
+
+
+def test_source_year_is_not_required_when_analysis_does_not_cite_it():
+    outcome = VALIDATOR.validate(
+        Strategy.DECOMPOSITION,
+        "Summarize the attached report for a busy manager. Keep it very short.",
+        original_prompt="Please summarize this 2024 annual report about climate policy "
+                        "for parliament in plain English today.",
+        analysis=RequirementAnalysisResult(),
+    )
+    assert ViolationKind.MISSING_EXPLICIT_DETAIL not in kinds(outcome)
+
+
+def test_cited_number_still_required_when_analysis_cites_it():
+    # The 200-word limit is an explicit constraint: dropping it must fail.
+    outcome = VALIDATOR.validate(
+        Strategy.DECOMPOSITION,
+        "Write a python script that parses nginx logs. Output a CSV summary. Do not use Java.",
+        original_prompt=ORIGINAL, analysis=ANALYSIS)
+    assert not outcome.valid
+
+
+def test_characterization_lowercase_invented_tech_is_not_detected():
+    # KNOWN LIMITATION (lexical heuristic): lowercase non-lexicon technologies
+    # are invisible to specific_terms. Pinned so any strengthening is deliberate.
+    outcome = VALIDATOR.validate(Strategy.CONTEXT_INJECTION, GOOD + " Build the ui with svelte and graphql.",
+                                 original_prompt=ORIGINAL, analysis=ANALYSIS)
+    assert outcome.valid
+
+
+def test_characterization_nested_placeholder_and_word_numbers():
+    # KNOWN LIMITATIONS, pinned: [[insert ...]] matches the inner placeholder;
+    # invented word-form numbers are not digit specifics.
+    nested = VALIDATOR.validate(Strategy.CONTEXT_INJECTION, GOOD + " Audience: [[insert target audience]].",
+                                original_prompt=ORIGINAL, analysis=ANALYSIS)
+    assert nested.valid
+    wordy = VALIDATOR.validate(Strategy.CONTEXT_INJECTION, GOOD + " Allow five thousand rows.",
+                               original_prompt=ORIGINAL, analysis=ANALYSIS)
+    assert wordy.valid
 
 
 def test_violation_messages_never_quote_prompt_or_generated_text():

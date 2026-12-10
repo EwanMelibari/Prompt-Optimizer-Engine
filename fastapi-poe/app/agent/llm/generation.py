@@ -5,8 +5,10 @@
 
 Each request gets the same original prompt, classification and analysis, plus
 exactly ONE strategy definition; requests never see each other's output. They
-run concurrently via asyncio.gather(return_exceptions=True) -- deliberately
-NOT TaskGroup, whose fail-fast cancellation would discard sibling successes.
+run concurrently; completions are processed (and reported via `on_result`) as
+each strategy finishes via asyncio.wait(FIRST_COMPLETED) -- deliberately NOT
+TaskGroup, whose fail-fast cancellation would discard sibling successes. The
+returned tuple is nevertheless assembled in fixed STRATEGIES order.
 
 Retry policy: at most one correction retry per alternative, only for
 potentially correctable failures (malformed/empty output, validation
@@ -150,8 +152,8 @@ def _parse_prompt(text: str) -> str:
         body = fenced.group(1)
     try:
         data = json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise _MalformedOutput from exc
+    except json.JSONDecodeError:
+        raise _MalformedOutput from None
     if not isinstance(data, dict):
         raise _MalformedOutput
     value = data.get("prompt")
@@ -187,33 +189,45 @@ class PromptGenerator:
             )
             for definition in STRATEGIES
         ]
+        by_index = {task: i for i, task in enumerate(tasks)}
+        outcomes: dict[int, GeneratedAlternative | GenerationError] = {}
+        pending: set[asyncio.Task] = set(tasks)
+
+        def notify(result: GeneratedAlternative | GenerationError) -> None:
+            if on_result is None:
+                return
+            try:
+                on_result(result)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass  # a progress consumer must not invalidate generation
+
         try:
-            raw = await asyncio.gather(*tasks, return_exceptions=True)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                # Callback in STRATEGIES order among simultaneously-done tasks;
+                # each callback fires as its strategy finishes, without waiting
+                # for slower siblings. Final tuple assembly is below, in order.
+                for task in sorted(done, key=by_index.__getitem__):
+                    definition = STRATEGIES[by_index[task]]
+                    if task.cancelled() or isinstance(task.exception(), asyncio.CancelledError):
+                        for sibling in pending:
+                            sibling.cancel()
+                        raise asyncio.CancelledError()
+                    exc = task.exception()
+                    if exc is not None:  # unexpected bug in one branch only
+                        result = GenerationError(
+                            FailureStage.PROMPT_GENERATION, FailureType.INTERNAL_ERROR, definition.id)
+                    else:
+                        result = task.result()
+                    outcomes[by_index[task]] = result
+                    notify(result)
         except asyncio.CancelledError:
-            for task in tasks:
+            for task in pending:
                 task.cancel()
             raise
-        results: list[GeneratedAlternative | GenerationError] = []
-        for definition, outcome in zip(STRATEGIES, raw):
-            if isinstance(outcome, asyncio.CancelledError):
-                for task in tasks:
-                    task.cancel()
-                raise outcome
-            if isinstance(outcome, BaseException):  # unexpected bug in one branch
-                result: GeneratedAlternative | GenerationError = GenerationError(
-                    FailureStage.PROMPT_GENERATION, FailureType.INTERNAL_ERROR, definition.id
-                )
-            else:
-                result = outcome
-            results.append(result)
-            if on_result is not None:
-                try:
-                    on_result(result)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    pass  # a progress consumer must not invalidate generation
-        return tuple(results)
+        return tuple(outcomes[i] for i in range(len(STRATEGIES)))
 
     async def _generate_one(
         self,
@@ -287,7 +301,7 @@ class PromptGenerator:
                 assert outcome.violations
                 return _Failure(
                     GenerationError(outcome.violations[0].stage, FailureType.MALFORMED_RESPONSE, strategy),
-                    tuple(v.description for v in outcome.violations),
+                    tuple(dict.fromkeys(v.description for v in outcome.violations)),
                 )
         return None
 

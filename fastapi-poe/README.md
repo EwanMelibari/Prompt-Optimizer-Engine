@@ -50,9 +50,13 @@ Notes verified against Ollama 0.40.21 + `qwen3.5:4b`:
 - The adapter sends `think: false`: this model's thinking mode defaults on
   and otherwise spends the entire token budget on the discarded thinking
   trace, returning empty content.
-- A cold model load took ~33 s in probing. Warm the model once
-  (`ollama run qwen3.5:4b "hi"`) or expect the first request to be slow;
-  stage timeouts are placeholders until measured (EXP-04/05).
+- A cold model load took ~33 s on the first-ever load in probing (3.6 s
+  after `ollama stop` with the model in page cache). The application pays
+  this **at startup**: the FastAPI lifespan warms the classifier and issues
+  one throwaway minimal completion to load the model before serving, so
+  the first real request never hits the analyzer's 20 s stage timeout on a
+  cold model. If warmup fails, startup fails. Stage timeouts otherwise
+  remain placeholders until measured (EXP-04/05).
 
 ### Concurrency
 
@@ -69,10 +73,14 @@ hardware shows a real throughput win.
 
 ```bash
 PYTHONPATH=app .venv/bin/python -m uvicorn main:app --port 8000
-curl http://127.0.0.1:8000/health   # provider/model configuration (no LLM call)
+curl http://127.0.0.1:8000/health   # configuration + readiness (warmup done)
 ```
 
-`/health` reports configuration only; it never calls the model.
+Startup (lifespan): builds the pipeline, warms the classifier and loads
+the Ollama model with one minimal completion, and only then accepts
+requests; a warmup failure fails startup. Shutdown closes the classifier
+and the LLM client. `/health` reports `configured` (env valid) and
+`ready` (warmup completed) and never calls the model itself.
 
 ## Use the pipeline in code
 
@@ -82,10 +90,19 @@ from agent.input_classification import LayaIntentClassifier
 from agent.llm import ProviderSettings, build_pipeline
 from input_handling import InputPipeline, InputSnapshot, LatestWinsScheduler
 
+def render_event(event):
+    print(event.event_type, event.snapshot_id, event.strategy)  # your UI hook
+
+
+def render(snapshot_id, result):
+    print(snapshot_id, result.status)  # your UI hook
+
+
 async def main():
     classifier = LayaIntentClassifier()
     pipeline = build_pipeline(ProviderSettings.from_env(), classifier=classifier)
-    await classifier.warmup()  # Laya must be warmed up before classify(); see input_classification docs
+    await pipeline.warmup()  # classifier load + one throwaway model-load completion
+    input_pipeline = None  # late-bound below (scheduler needs is_current)
     scheduler = LatestWinsScheduler(
         process=lambda snap: pipeline.run(snap, is_current=lambda sid: input_pipeline.is_current(sid),
                                           on_event=render_event),
@@ -97,13 +114,16 @@ async def main():
     scheduler.start()
     input_pipeline.submit_text("write a python script that parses logs ...")
     await asyncio.sleep(...)
+    input_pipeline.close()
     await scheduler.aclose()
+    await pipeline.aclose()  # closes classifier + LLM client
 ```
 
 Simpler: `PromptPipeline.run(snapshot, is_current=..., on_event=...)` matches
 the scheduler's `process` signature directly. Events
 (`intent_ready`, `analysis_ready`, `alternative_ready`, `pipeline_completed`)
-carry the snapshot id; stale events are dropped by the pipeline before they
+carry the snapshot id; `alternative_ready` fires when a validated
+alternative finishes; stale events are dropped by the pipeline before they
 reach your consumer. See `app/agent/llm/pipeline.py`.
 
 ## Tests

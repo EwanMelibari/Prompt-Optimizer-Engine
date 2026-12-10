@@ -4,9 +4,13 @@
 
 The pipeline (not LatestWinsScheduler) emits progress events, carries the
 snapshot id on every event, and drops stale events before forwarding them to
-the consumer. A consumer that raises cannot invalidate generation work.
-The pipeline is UI-agnostic: `run()` matches the scheduler's `process`
-signature, `is_current(snapshot_id)` is the scheduler/input-pipeline seam.
+the consumer. `alternative_ready` is emitted when a completed alternative
+has passed validation, before slower siblings finish. Final results are
+re-checked with collection validation (exactly one valid result per
+strategy) before the status is computed. A consumer that raises cannot
+invalidate generation work. The pipeline is UI-agnostic: `run()` matches
+the scheduler's `process` signature, `is_current(snapshot_id)` is the
+scheduler/input-pipeline seam.
 
 Statuses: COMPLETE (3 valid alternatives), PARTIAL (1-2), FAILED (0, or
 analysis failed), STALE (input superseded before generation started; the
@@ -24,7 +28,8 @@ from agent.input_classification import IntentClassificationResult
 from input_handling import InputSnapshot
 
 from .analysis import RequirementAnalysisResult
-from .errors import GenerationError
+from .client import LLMRequest
+from .errors import FailureStage, FailureType, GenerationError
 from .generation import GeneratedAlternative, PromptGenerator
 from .strategies import STRATEGIES, Strategy
 from .validation import OutputValidator
@@ -62,6 +67,12 @@ class PipelineResult:
     errors: tuple[GenerationError, ...] = ()
 
 
+_EXPECTED = tuple(s.id for s in STRATEGIES)
+_ORDER = {s: i for i, s in enumerate(_EXPECTED)}
+_WARMUP_REQUEST = LLMRequest(system="Reply with a short greeting.", user="hi",
+                             temperature=0.0, max_tokens=8)
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
     deadline_s: float = 300.0  # overall budget from run() start (local model: generous)
@@ -86,6 +97,35 @@ class PromptPipeline:
         self._generator = generator
         self._validator = validator or OutputValidator()
         self._config = config or PipelineConfig()
+
+    def _clients(self):
+        """Distinct LLM clients held by analyzer/generator (shared in the
+        standard wiring; deduped so warmup/close happen once per client)."""
+        seen, clients = set(), []
+        for stage in (self._analyzer, self._generator):
+            client = getattr(stage, "_client", None)
+            if client is not None and id(client) not in seen:
+                seen.add(id(client))
+                clients.append(client)
+        return clients
+
+    async def warmup(self) -> None:
+        """Load the classifier and the local model once, before serving.
+
+        A cold Ollama load takes ~33 s — longer than the analyzer's 20 s
+        stage timeout — so the first real request must not be the one that
+        pays it. The throwaway completion's result is discarded; no prompt
+        or response text is logged. Failures propagate (startup failure).
+        """
+        await self._classifier.warmup()
+        for client in self._clients():
+            await client.complete(_WARMUP_REQUEST)
+
+    async def aclose(self) -> None:
+        """Close classifier and LLM clients (once each)."""
+        await self._classifier.aclose()
+        for client in self._clients():
+            await client.aclose()
 
     async def run(
         self,
@@ -113,6 +153,10 @@ class PromptPipeline:
             return PipelineResult(sid, PipelineStatus.STALE)
 
         classification = await self._classifier.classify(snapshot.text)
+        if not is_current(sid):
+            # Superseded during classification: never spend the expensive
+            # analyzer call (or emit progress) for obsolete input.
+            return PipelineResult(sid, PipelineStatus.STALE, classification)
         emit(PipelineEvent(PipelineEventType.INTENT_READY, sid))
 
         analysis = await self._analyzer.analyze(snapshot.text, classification)
@@ -124,8 +168,20 @@ class PromptPipeline:
         if not is_current(sid):
             return PipelineResult(sid, PipelineStatus.STALE, classification, analysis)
 
+        announced: set[Strategy] = set()
+
         def on_generated(result: GeneratedAlternative | GenerationError) -> None:
-            if isinstance(result, GeneratedAlternative):
+            # Validate BEFORE announcing: alternative_ready means "accepted".
+            # Duplicates/invalid identities are never published.
+            if not isinstance(result, GeneratedAlternative) or result.strategy in announced:
+                return
+            if result.strategy not in _ORDER:
+                return
+            outcome = self._validator.validate(
+                result.strategy, result.prompt,
+                original_prompt=snapshot.text, analysis=analysis)
+            if outcome.valid:
+                announced.add(result.strategy)
                 emit(PipelineEvent(PipelineEventType.ALTERNATIVE_READY, sid, result.strategy))
 
         generated = await self._generator.generate(
@@ -137,24 +193,40 @@ class PromptPipeline:
             on_result=on_generated,
         )
 
+        # Collection validation at the pipeline boundary: do not trust the
+        # generator alone for the exactly-one-per-strategy invariant.
+        errors: list[GenerationError] = [r for r in generated if isinstance(r, GenerationError)]
+        candidates = [r for r in generated if isinstance(r, GeneratedAlternative)]
+        collection = self._validator.validate_collection(
+            candidates, original_prompt=snapshot.text, analysis=analysis, expected=_EXPECTED)
+        counts: dict[Strategy, int] = {}
+        for cand in candidates:
+            try:
+                counts[Strategy(cand.strategy)] = counts.get(Strategy(cand.strategy), 0) + 1
+            except ValueError:
+                pass
         alternatives: list[GeneratedAlternative] = []
-        errors: list[GenerationError] = []
-        for result in generated:  # generator already returns STRATEGIES order
-            if isinstance(result, GenerationError):
-                errors.append(result)
-                continue
-            outcome = self._validator.validate(
-                result.strategy, result.prompt,
-                original_prompt=snapshot.text, analysis=analysis,
-            )
-            if outcome.valid:
-                alternatives.append(result)
+        for cand, outcome in zip(candidates, collection.per_alternative):
+            if outcome.valid and counts.get(cand.strategy, 0) == 1:
+                alternatives.append(cand)
+            elif outcome.valid:
+                pass  # duplicate: excluded below, one structural error per strategy
             else:
                 err = outcome.to_error()
                 if err is not None:
                     errors.append(err)
+        for strategy_id, count in counts.items():
+            if count > 1:
+                errors.append(GenerationError(
+                    FailureStage.STRUCTURAL_VALIDATION, FailureType.MALFORMED_RESPONSE, strategy_id))
+        errored = {e.strategy for e in errors}
+        for expected_id in _EXPECTED:
+            if expected_id not in counts and expected_id not in errored:
+                errors.append(GenerationError(
+                    FailureStage.STRUCTURAL_VALIDATION, FailureType.MALFORMED_RESPONSE, expected_id))
+        alternatives.sort(key=lambda a: _ORDER.get(a.strategy, len(_ORDER)))
 
-        if len(alternatives) == len(STRATEGIES):
+        if collection.valid:
             status = PipelineStatus.COMPLETE
         elif alternatives:
             status = PipelineStatus.PARTIAL

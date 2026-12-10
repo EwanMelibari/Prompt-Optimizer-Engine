@@ -43,12 +43,13 @@ class ProviderSettings:
         raw_timeout = source.get("LLM_REQUEST_TIMEOUT_S", "120")
         try:
             max_concurrent = int(raw_concurrent)
-        except (TypeError, ValueError) as exc:
-            raise LLMConfigurationError("LLM_MAX_CONCURRENT_REQUESTS must be an integer") from exc
+        except (TypeError, ValueError):
+            # Suppressed chaining: int() error text echoes the raw env value.
+            raise LLMConfigurationError("LLM_MAX_CONCURRENT_REQUESTS must be an integer") from None
         try:
             timeout = float(raw_timeout)
-        except (TypeError, ValueError) as exc:
-            raise LLMConfigurationError("LLM_REQUEST_TIMEOUT_S must be a number") from exc
+        except (TypeError, ValueError):
+            raise LLMConfigurationError("LLM_REQUEST_TIMEOUT_S must be a number") from None
         settings = cls(
             provider=provider,
             base_url=source.get("OLLAMA_BASE_URL", "http://localhost:11434"),
@@ -81,13 +82,21 @@ class ProviderSettings:
         )
 
 
-def build_pipeline(settings: ProviderSettings | None = None, *, classifier=None):
+def build_pipeline(settings: ProviderSettings | None = None, *, classifier=None,
+                   analyzer_config=None):
     """Wire classifier + analyzer + generator + pipeline sharing one client.
 
     Imports are local so `agent.llm.config` stays usable for a bare
     `ProviderSettings.from_env()` check (e.g. /health) without pulling the
-    whole pipeline. The classifier must be warmed up by the caller
-    (`await classifier.warmup()`) when it is the Laya adapter.
+    whole pipeline. Callers must `await pipeline.warmup()` before serving
+    (classifier load + one throwaway model-load completion) and
+    `await pipeline.aclose()` at shutdown.
+
+    Timeout separation is deliberate: `settings.request_timeout_s` bounds a
+    single provider HTTP request, while the analyzer's stage timeout is its
+    own `AnalyzerConfig` (default 20 s, a measured placeholder). They are
+    never silently substituted for each other; pass `analyzer_config` to set
+    the stage timeout explicitly at wiring time.
     """
     from agent.input_classification import LayaIntentClassifier
 
@@ -100,6 +109,6 @@ def build_pipeline(settings: ProviderSettings | None = None, *, classifier=None)
     client = settings.build_client()
     return PromptPipeline(
         classifier=classifier or LayaIntentClassifier(),
-        analyzer=RequirementAnalyzer(client),
+        analyzer=RequirementAnalyzer(client, analyzer_config),
         generator=PromptGenerator(client, OutputValidator()),
     )

@@ -272,6 +272,51 @@ def test_on_result_callback_fires_per_strategy_and_its_errors_are_swallowed():
     assert all(isinstance(r, GeneratedAlternative) for r in results)
 
 
+def test_on_result_fires_as_each_strategy_finishes_not_after_all():
+    async def go():
+        seen = []
+        started = time.monotonic()
+
+        class SlowStructured:
+            async def complete(self, request):
+                if strategy_of(request) is Strategy.STRUCTURED_REASONING:
+                    await asyncio.sleep(0.6)
+                else:
+                    await asyncio.sleep(0.05)
+                return good_json()
+
+            async def aclose(self):
+                pass
+
+        gen = PromptGenerator(SlowStructured(), OutputValidator())
+        task = asyncio.create_task(gen.generate(
+            ORIGINAL, CLASSIFICATION, ANALYSIS,
+            on_result=lambda r: seen.append((time.monotonic() - started, getattr(r, "strategy", None)))))
+        results = await task
+        return seen, results, time.monotonic() - started
+
+    seen, results, elapsed = asyncio.run(go())
+    assert seen and seen[0][0] < 0.3  # first callback long before the 0.6s sibling
+    assert [s for _, s in seen][:1] == [Strategy.DECOMPOSITION]
+    # Final ordering remains deterministic STRATEGIES order regardless of finish order.
+    assert [r.strategy for r in results] == list(Strategy)
+
+
+def test_on_result_fires_for_failed_strategy_without_blocking_siblings():
+    async def go():
+        seen = []
+        client = ScriptedClient({Strategy.DECOMPOSITION: [LLMProviderError("down")]})
+        gen = PromptGenerator(client, OutputValidator())
+        results = await gen.generate(ORIGINAL, CLASSIFICATION, ANALYSIS,
+                                      on_result=lambda r: seen.append(getattr(r, "strategy", None)))
+        return seen, results
+
+    seen, results = asyncio.run(go())
+    assert set(seen) == set(Strategy)  # callbacks for failures and successes alike
+    assert isinstance(results[0], GenerationError)
+    assert all(isinstance(r, GeneratedAlternative) for r in results[1:])
+
+
 def test_config_rejects_more_than_one_retry():
     import pytest
     with pytest.raises(ValueError):

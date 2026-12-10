@@ -81,8 +81,11 @@ in `STRATEGIES` order.
 
 - One request per strategy: same prompt/classification/analysis, exactly one
   `StrategyDefinition`, response schema `{"prompt": string}`.
-- Concurrent via `asyncio.gather(return_exceptions=True)` + explicit
-  cancellation handling — not `TaskGroup` (fail-fast would discard siblings).
+- Concurrent requests; completions are processed as each strategy finishes
+  via `asyncio.wait(FIRST_COMPLETED)` + explicit cancellation handling — not
+  `TaskGroup` (fail-fast would discard siblings) and not a bare `gather`
+  (callbacks would wait for the slowest sibling). The returned tuple is
+  still assembled in fixed `STRATEGIES` order.
 - Per-request timeout = `min(per_request_timeout_s, time until the shared
   deadline)`; the deadline is computed once by the pipeline and never
   refreshed for a retry.
@@ -103,12 +106,15 @@ in `STRATEGIES` order.
 and `validate_collection(alternatives, ...)` (exactly one per strategy, no
 duplicates). Checks, in order: non-empty/identity (structural); placeholder
 shape `[insert <detail>]` (structural); explicit analysis constraints
-preserved via evidence match / stemmed overlap / specifics-subset, with
-negation cues required when the constraint is negated (constraint);
-explicit technologies/numbers from the original prompt still present
-(constraint); original-prompt negation retained even if analysis missed it
-(constraint); invented specifics via `grounding.ungrounded_specifics` with
-placeholders, markdown headings/bold labels, and step/list numbers removed
+preserved via evidence match / stemmed overlap / specifics-subset, with a
+negation cue bound to the excluded item's clause required when the
+constraint is negated (constraint); explicit technologies from the original
+prompt still present, and numbers/versions only when the analysis cites
+them (constraint); original-prompt negation retained per negated clause
+even if analysis missed it (constraint); invented specifics via
+`grounding.ungrounded_specifics` with placeholders, markdown headings/bold
+labels, step/list/cardinal scaffolding and ordinary scaffolding words
+removed, and `missing_information` terms treated as grounded
 (semantic). Violation descriptions are generic (no quoted user/generated
 text) and double as retry instructions.
 
@@ -124,14 +130,25 @@ with `grounding`): paraphrase can false-positive; drift can pass.
 `PromptPipeline(classifier, analyzer, generator, validator, config)`:
 `run(snapshot, *, is_current, on_event)` matches the scheduler's `process`
 signature (wire it as in `fastapi-poe/README.md`). It emits `intent_ready`,
-`analysis_ready`, `alternative_ready` (per successful strategy, as it
-finishes), `pipeline_completed` — each with the snapshot id — and drops
-stale events before forwarding (checked at every emit). Consumer exceptions
-are swallowed. Statuses: `COMPLETE` (3 valid), `PARTIAL` (1–2), `FAILED` (0,
-or analysis failed), plus `STALE` when the input was superseded before
+`analysis_ready`, `alternative_ready` (when a completed alternative has
+passed validation — before slower siblings finish; rejected, failed and
+duplicate alternatives are never announced), `pipeline_completed` — each
+with the snapshot id — and drops stale events before forwarding (checked
+at every emit, plus immediately after classification, before the analyzer
+is called). Consumer exceptions are swallowed. Before computing the
+status, the pipeline runs collection validation on what the generator
+returned, so duplicates/missing strategies cannot produce `COMPLETE`.
+Statuses: `COMPLETE` (collection valid), `PARTIAL` (1–2 kept), `FAILED`
+(0, or analysis failed), plus `STALE` when the input was superseded before
 generation started (scheduler discards it either way). Analysis failure
 short-circuits generation. The overall deadline starts at `run()` and is
 handed to the generator unchanged.
+
+`warmup()`/`aclose()` lifecycle: `warmup()` loads the classifier, then
+issues one throwaway minimal completion per distinct LLM client to pay
+the cold Ollama model load at startup (result discarded, nothing logged);
+failures propagate as startup failure. `aclose()` closes the classifier
+and each distinct client once.
 
 ## Tests
 
@@ -141,11 +158,14 @@ handed to the generator unchanged.
 | `test_ollama_client.py` | Payload shape, schema `format`, status/error mapping without leaks, concurrency cap, cancellation, config validation |
 | `test_validation.py` | Structural/constraint/placeholder/unsupported checks, negation, collection, real-run regressions |
 | `test_generation.py` | 3 strategies/shared inputs, concurrency, sibling isolation, timeout, retry policy (once/correctable/same-inputs/stale/deadline), cancellation |
-| `test_pipeline.py` | Ordering, events + snapshot ids, stale filtering, PARTIAL/FAILED/STALE, consumer failure, cancellation |
+| `test_pipeline.py` | Ordering, events + snapshot ids, stale filtering (incl. during classification), PARTIAL/FAILED/STALE, collection validation, consumer failure, cancellation, warmup/aclose |
+| `test_main.py` (in `app/`) | FastAPI lifespan: warmup before serving, startup failure blocks serving, shutdown closes resources, `/health` readiness |
 | `test_ollama_real.py` | **Opt-in only** (`RUN_REAL_OLLAMA_TESTS=1`): plain completion, small schema, model-not-found, real analyzer end-to-end |
 
 Run the unit suite with `PYTHONPATH=app .venv/bin/python -m pytest app -q`
 from `fastapi-poe/` (no Ollama or Laya needed). Real-run records:
-adapter tests 4 passed in 33 s; full pipeline smoke with the real model
-reached `COMPLETE` 3/3 in 11.9 s warm (an earlier run was `PARTIAL` —
-validator false positives above, since fixed).
+adapter tests 4 passed; full pipeline smoke with the real model reached
+`COMPLETE` 3/3 (15.6 s incl. analysis; a 3.6 s cold-load warmup after
+`ollama stop`, vs ~33 s on the first-ever load). Progressive events were
+observed at distinct times (e.g. `structured_reasoning` ready at 13.3 s,
+before its slower siblings).

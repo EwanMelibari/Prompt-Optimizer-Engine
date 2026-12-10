@@ -4,9 +4,10 @@ Each generated alternative is checked independently:
 
 * structural: non-empty, valid strategy identity, well-formed placeholders;
 * constraints: every explicit analysis constraint must survive (token-level
-  evidence match, plus negation/exclusion cues when the constraint is
-  negated), and explicit technologies / numbers from the original prompt
-  must still be present;
+  evidence match, plus a negation cue bound to the excluded item's clause
+  when the constraint is negated), explicit technologies from the original
+  prompt must still be present, and numbers/versions the analysis cites
+  explicitly must be preserved;
 * unsupported details: specific terms (technologies, versions, numbers,
   capitalised names) in the alternative that appear in neither the original
   prompt nor the grounded analysis are flagged.
@@ -34,12 +35,26 @@ from .strategies import STRATEGIES, Strategy
 PLACEHOLDER_RE = re.compile(r"\[[^\[\]]*\]")
 _PLACEHOLDER_VALID = re.compile(r"^\[insert\s+[^\[\]]+\]$", re.IGNORECASE)
 _LIST_MARKER = re.compile(r"(?m)^\s*\d+[.)]\s+")
-_STEP_NUMBER = re.compile(r"(?i)\bstep\s+\d+\b")
+_STEP_NUMBER = re.compile(r"(?i)\b(?:steps?|phases?|parts?|sections?)\s+\d+\b")
+_CARDINAL_SCAFFOLD = re.compile(r"(?i)\b\d+\s+(?:steps?|sections?|parts?|phases?|stages?)\b")
 
 _NEGATION_CUES = (
     "not", "no", "never", "without", "don't", "dont", "do not", "must not",
     "should not", "avoid", "exclude", "excluding", "except", "unless", "rather than",
+    "instead of",
 )
+_SINGLE_CUES = frozenset(
+    "not no never without dont avoid exclude excluding except unless".split())
+_PHRASE_CUES = frozenset({
+    ("do", "not"), ("must", "not"), ("should", "not"), ("rather", "than"),
+    ("instead", "of"), ("don", "t"),
+})
+_SEGMENT_BREAKS = ",;.:!?\n"
+# Ordinary scaffolding words that specific_terms flags when capitalised
+# mid-sentence ("Format", "FAQ"): their presence asserts nothing specific.
+_SCAFFOLD_TERMS = frozenset(
+    "format output structure section sections step steps example examples note notes "
+    "faq introduction conclusion approach process verification result results".split())
 
 
 class ViolationKind(StrEnum):
@@ -144,6 +159,65 @@ def _has_negation(text: str) -> bool:
     return any(re.search(rf"(?<![a-z]){re.escape(cue)}(?![a-z])", low) for cue in _NEGATION_CUES)
 
 
+def _segments(text: str) -> list[list[str]]:
+    """Case-folded tokens grouped into clause segments (split on , ; . : ! ? newline)."""
+    segments: list[list[str]] = [[]]
+    prev_end = 0
+    for m in re.finditer(r"[A-Za-z0-9][A-Za-z0-9_.+#-]*", text):
+        if any(ch in _SEGMENT_BREAKS for ch in text[prev_end:m.start()]):
+            segments.append([])
+        segments[-1].append(m.group().casefold().rstrip(".-"))
+        prev_end = m.end()
+    return [s for s in segments if s]
+
+
+def _segment_has_cue(tokens: list[str]) -> bool:
+    if any(t in _SINGLE_CUES for t in tokens):
+        return True
+    return any((a, b) in _PHRASE_CUES for a, b in zip(tokens, tokens[1:]))
+
+
+def _negation_binds(text: str, target: str) -> bool:
+    """True if every occurrence of `target` sits in a clause segment that also
+    carries a negation cue within 4 tokens. This is what stops "Use Java, not
+    Python" from satisfying "without using Java" (cue present, wrong target)."""
+    found = False
+    for tokens in _segments(text):
+        for i, tok in enumerate(tokens):
+            if tok != target:
+                continue
+            found = True
+            cue_at = [j for j, t in enumerate(tokens) if t in _SINGLE_CUES]
+            cue_at += [j for j in range(len(tokens) - 1) if (tokens[j], tokens[j + 1]) in _PHRASE_CUES]
+            if not any(abs(i - j) <= 4 for j in cue_at):
+                return False
+    return found
+
+
+def _negation_satisfied(text: str, targets: set[str], generated_tokens: set[str]) -> bool:
+    present = [t for t in targets if t in generated_tokens]
+    if not present:
+        return _has_negation(text)
+    return all(_negation_binds(text, t) for t in present)
+
+
+def _original_negation_satisfied(original: str, text: str, generated_tokens: set[str]) -> bool:
+    for segment in _segments(original):
+        if not _segment_has_cue(segment):
+            continue
+        cue_at = next((i for i, t in enumerate(segment) if t in _SINGLE_CUES), None)
+        if cue_at is None:  # phrase cue
+            cue_at = next((i for i in range(len(segment) - 1)
+                           if (segment[i], segment[i + 1]) in _PHRASE_CUES), 0)
+        targets = specific_terms(" ".join(segment)) | {
+            t for t in segment[cue_at + 1:]
+            if t not in _STOPWORDS and t not in _SINGLE_CUES and t != "please"
+        }
+        if not _negation_satisfied(text, targets, generated_tokens):
+            return False
+    return True
+
+
 def _tokens(text: str) -> set[str]:
     return {t.casefold().rstrip(".-") for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.+#-]*", text)}
 
@@ -161,10 +235,12 @@ def _clean_for_specifics(text: str) -> str:
     without_headings = _HEADING_LINE.sub("", without_placeholders)
     without_bold = _BOLD_SPAN.sub(" ", without_headings)
     without_steps = _STEP_NUMBER.sub("step", without_bold)
-    return _LIST_MARKER.sub("", without_steps)
+    without_cardinals = _CARDINAL_SCAFFOLD.sub("steps", without_steps)
+    return _LIST_MARKER.sub("", without_cardinals)
 
 
-def _analysis_sources(analysis: RequirementAnalysisResult) -> tuple[str, ...]:
+def _analysis_sources(analysis: RequirementAnalysisResult,
+                        *, include_missing: bool = True) -> tuple[str, ...]:
     sources: list[str] = []
     for req in analysis.requirements:
         sources.append(req.text)
@@ -173,6 +249,10 @@ def _analysis_sources(analysis: RequirementAnalysisResult) -> tuple[str, ...]:
     for constraint in analysis.constraints:
         sources.append(constraint.text)
         sources.append(constraint.evidence)
+    if include_missing:
+        # Terms the analysis itself flagged as missing are legitimate context
+        # for the generated prompt, not invented details.
+        sources += [m.description for m in analysis.missing_information]
     return tuple(sources)
 
 
@@ -222,11 +302,15 @@ class OutputValidator:
                 or _constraint_preserved(constraint.text, text, generated_stems, generated_tokens)
             )
             negated = _has_negation(constraint.evidence) or _has_negation(constraint.text)
-            if negated and not _has_negation(text):
-                violations.append(ValidationViolation(
-                    ViolationKind.NEGATION_LOST, FailureStage.CONSTRAINT_VALIDATION,
-                    "a negated constraint or exclusion lost its negation; "
-                    "keep the negation and the excluded item"))
+            if negated:
+                targets = specific_terms(constraint.evidence) | specific_terms(constraint.text)
+                satisfied = (_negation_satisfied(text, targets, generated_tokens)
+                             if targets else _has_negation(text))
+                if not satisfied:
+                    violations.append(ValidationViolation(
+                        ViolationKind.NEGATION_LOST, FailureStage.CONSTRAINT_VALIDATION,
+                        "a negated constraint or exclusion lost its negation; "
+                        "keep the negation and the excluded item"))
             if not preserved:
                 violations.append(ValidationViolation(
                     ViolationKind.MISSING_CONSTRAINT, FailureStage.CONSTRAINT_VALIDATION,
@@ -234,9 +318,15 @@ class OutputValidator:
                     "preserve every listed constraint"))
 
         # -- explicit technologies / numbers from the original prompt ------ #
+        # Technologies are always preserved. Numbers/versions are required
+        # only when the analysis cites them as explicit (e.g. the 200-word
+        # constraint): a summarised source's year must not have to be echoed.
+        cited_tokens = {t for s in _analysis_sources(analysis, include_missing=False)
+                        for t in _tokens(s)}
         required = {
             term for term in specific_terms(original_prompt)
-            if term in TECH_LEXICON or any(c.isdigit() for c in term)
+            if term in TECH_LEXICON
+            or (any(c.isdigit() for c in term) and term in cited_tokens)
         }
         if required - generated_tokens:
             violations.append(ValidationViolation(
@@ -245,15 +335,23 @@ class OutputValidator:
                 "prompt is missing; preserve it"))
 
         # -- negation in the original prompt, even if analysis missed it --- #
-        if _has_negation(original_prompt) and not analysis.constraints and not _has_negation(text):
-            violations.append(ValidationViolation(
-                ViolationKind.NEGATION_LOST, FailureStage.CONSTRAINT_VALIDATION,
-                "a negation or exception from the original prompt lost its "
-                "negation; keep it"))
+        # Always runs (deduped against constraint-loop findings): other
+        # constraints existing must not disable this fallback. Evaluated per
+        # negated clause: a cue belonging to one clause (Java) must not
+        # satisfy another clause's exception (appendix).
+        if _has_negation(original_prompt) and not any(
+                v.kind is ViolationKind.NEGATION_LOST for v in violations):
+            satisfied = _original_negation_satisfied(original_prompt, text, generated_tokens)
+            if not satisfied:
+                violations.append(ValidationViolation(
+                    ViolationKind.NEGATION_LOST, FailureStage.CONSTRAINT_VALIDATION,
+                    "a negation or exception from the original prompt lost its "
+                    "negation; keep it"))
 
         # -- unsupported invented specifics -------------------------------- #
         cleaned = _clean_for_specifics(text)
-        unsupported = ungrounded_specifics(cleaned, original_prompt, *_analysis_sources(analysis))
+        unsupported = (ungrounded_specifics(cleaned, original_prompt, *_analysis_sources(analysis))
+                       - _SCAFFOLD_TERMS)
         if unsupported:
             violations.append(ValidationViolation(
                 ViolationKind.UNSUPPORTED_SPECIFIC, FailureStage.SEMANTIC_VALIDATION,

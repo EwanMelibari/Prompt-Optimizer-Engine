@@ -213,6 +213,163 @@ def test_cancellation_propagates():
     assert asyncio.run(go()) == "cancelled"
 
 
+def test_stale_during_classification_skips_analysis_and_generation():
+    state = {"current": True}
+
+    async def flip():
+        state["current"] = False
+
+    analyzer, llm = StubAnalyzer(), FakeLLM()
+    events = []
+    result = run_pipeline(
+        make_pipeline(classifier=StubClassifier(gate=flip), analyzer=analyzer, llm=llm),
+        is_current=lambda sid: state["current"], on_event=events.append)
+    assert result.status is PipelineStatus.STALE
+    assert analyzer.calls == []  # the expensive analyzer call never happens
+    assert llm.requests == []
+    assert events == []          # no stale progress events forwarded
+
+
+class StubGenerator:
+    """Returns a fixed tuple and reports each entry via on_result (like the real one)."""
+
+    def __init__(self, results):
+        self.results = tuple(results)
+
+    async def generate(self, prompt, classification, analysis, *, deadline=None,
+                       is_current=None, on_result=None):
+        if on_result is not None:
+            for r in self.results:
+                on_result(r)
+        return self.results
+
+
+def alt(strategy, text=GOOD):
+    from agent.llm import GeneratedAlternative
+    return GeneratedAlternative(strategy, text)
+
+
+def test_duplicate_strategies_cannot_produce_complete():
+    dup = [alt(Strategy.DECOMPOSITION), alt(Strategy.DECOMPOSITION),
+           alt(Strategy.STRUCTURED_REASONING)]
+    pipe = PromptPipeline(classifier=StubClassifier(), analyzer=StubAnalyzer(),
+                          generator=StubGenerator(dup), validator=OutputValidator())
+    result = run_pipeline(pipe)
+    assert result.status is not PipelineStatus.COMPLETE
+    assert [a.strategy for a in result.alternatives] == [Strategy.STRUCTURED_REASONING]
+    assert any(e.stage.value == "structural_validation" for e in result.errors)
+
+
+def test_missing_strategy_is_partial_with_structural_error():
+    missing = [alt(Strategy.DECOMPOSITION), alt(Strategy.CONTEXT_INJECTION)]
+    pipe = PromptPipeline(classifier=StubClassifier(), analyzer=StubAnalyzer(),
+                          generator=StubGenerator(missing), validator=OutputValidator())
+    result = run_pipeline(pipe)
+    assert result.status is PipelineStatus.PARTIAL
+    assert [a.strategy for a in result.alternatives] == [
+        Strategy.DECOMPOSITION, Strategy.CONTEXT_INJECTION]
+    assert any(e.stage.value == "structural_validation"
+               and e.strategy is Strategy.STRUCTURED_REASONING for e in result.errors)
+
+
+def test_rejected_alternative_never_emits_alternative_ready():
+    bad = GOOD.replace("python ", "")  # drops explicit python: pipeline validation rejects
+    results = [alt(Strategy.DECOMPOSITION, bad), alt(Strategy.CONTEXT_INJECTION),
+               alt(Strategy.STRUCTURED_REASONING)]
+    pipe = PromptPipeline(classifier=StubClassifier(), analyzer=StubAnalyzer(),
+                          generator=StubGenerator(results), validator=OutputValidator())
+    events = []
+    result = run_pipeline(pipe, on_event=events.append)
+    assert result.status is PipelineStatus.PARTIAL
+    ready = [e.strategy for e in events if e.event_type is PipelineEventType.ALTERNATIVE_READY]
+    assert ready == [Strategy.CONTEXT_INJECTION, Strategy.STRUCTURED_REASONING]
+
+
+def test_pipeline_warmup_loads_classifier_then_model_once():
+    import asyncio as _aio
+
+    order = []
+
+    class RecordingClassifier(StubClassifier):
+        async def warmup(self):
+            order.append("classifier")
+
+    seen_requests = []
+
+    class RecordingLLM(FakeLLM):
+        async def complete(self, request):
+            order.append("llm")
+            seen_requests.append(request)
+            if "Strategy: " not in request.system:  # warmup request
+                return "hello"
+            return await super().complete(request)
+
+    async def go():
+        llm = RecordingLLM()
+        pipe = PromptPipeline(
+            classifier=RecordingClassifier(),
+            analyzer=StubAnalyzer(),
+            generator=PromptGenerator(llm, OutputValidator()),
+            validator=OutputValidator(),
+        )
+        await pipe.warmup()
+        return order, seen_requests
+
+    seen, requests = _aio.run(go())
+    assert seen == ["classifier", "llm"]  # classifier first, then one model-load completion
+    assert len(requests) == 1 and requests[0].user == "hi"  # throwaway, no user prompt
+
+
+def test_pipeline_aclose_closes_classifier_and_client_once():
+    import asyncio as _aio
+
+    closed = []
+
+    class RecordingClassifier(StubClassifier):
+        async def aclose(self):
+            closed.append("classifier")
+
+    class RecordingLLM(FakeLLM):
+        async def aclose(self):
+            closed.append("llm")
+
+    async def go():
+        llm = RecordingLLM()
+        pipe = PromptPipeline(
+            classifier=RecordingClassifier(),
+            analyzer=StubAnalyzer(),
+            generator=PromptGenerator(llm, OutputValidator()),
+            validator=OutputValidator(),
+        )
+        # Analyzer stub has no _client; generator's client is the shared one here
+        # via a real RequirementAnalyzer would dedupe to a single llm close.
+        await pipe.aclose()
+
+    _aio.run(go())
+    assert closed == ["classifier", "llm"]
+
+
+def test_build_pipeline_keeps_analyzer_and_provider_timeouts_separate():
+    import asyncio as _aio
+
+    from agent.llm import AnalyzerConfig, ProviderSettings, build_pipeline
+
+    settings = ProviderSettings.from_env({})
+    assert settings.request_timeout_s == 120.0
+    pipe = build_pipeline(settings, classifier=StubClassifier())
+    try:
+        # Not silently derived from the 120s HTTP timeout: stage default stays 20s.
+        assert pipe._analyzer._config.timeout_s == AnalyzerConfig().timeout_s == 20.0
+    finally:
+        _aio.run(pipe.aclose())
+    pipe2 = build_pipeline(settings, classifier=StubClassifier(),
+                           analyzer_config=AnalyzerConfig(timeout_s=7.0))
+    try:
+        assert pipe2._analyzer._config.timeout_s == 7.0  # explicit wiring wins
+    finally:
+        _aio.run(pipe2.aclose())
+
+
 def test_pipeline_result_is_usable_as_scheduler_process():
     """Wiring contract: LatestWinsScheduler(process=pipeline.run-bound) shape."""
     import inspect
